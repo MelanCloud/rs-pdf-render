@@ -92,9 +92,12 @@ impl Program<Message> for Ink<'_> {
                 });
                 Some(Action::request_redraw().and_capture())
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let stroke = current.as_mut()?;
-                let p = *position - bounds.position();
+                // The event's position is in window space, but the page sits
+                // in the scrolled document; the cursor has the scroll added
+                // (and is only "levitating" once it leaves the document).
+                let p = cursor.land().position()? - bounds.position();
                 stroke.points.push(to_page(self.rotation, Point::new(p.x, p.y), bounds.size()));
                 Some(Action::request_redraw().and_capture())
             }

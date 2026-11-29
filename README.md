@@ -78,6 +78,10 @@ there are no ready-made packages for them yet.
   your browser. Back and Forward return you after a link or an outline entry.
 - **Picks up where you left off:** each file reopens at the same page, zoom
   and rotation.
+- **Follows changes:** when the open PDF is rewritten (by a script, a
+  LaTeX build, a print to PDF), it reloads within a second, keeping your
+  place, zoom and drawings. The file is never locked, so the program writing
+  it doesn't fail while it's open.
 - **Pen:** a simple pen with four colors, undo and redo.
 - **Print:** the system print dialog, with your drawings included.
 - **Password-protected PDFs:** it asks for the password, like Firefox.

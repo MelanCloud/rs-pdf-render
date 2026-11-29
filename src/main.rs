@@ -18,7 +18,7 @@ use iced::{Animation, Color, Event, Point, Size, Subscription, Task, Vector};
 use iced::{event, keyboard, mouse, window};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Space around and between pages.
 const GAP: f32 = 10.0;
@@ -43,6 +43,8 @@ const FIND_BATCH: usize = 16;
 /// it takes to fade.
 const ZOOM_SHOWN: Duration = Duration::from_millis(1200);
 const ZOOM_FADE: Duration = Duration::from_millis(250);
+/// How often the open file is checked for changes on disk.
+const FILE_CHECK: Duration = Duration::from_millis(500);
 /// How long a smooth scroll takes to settle.
 const GLIDE: Duration = Duration::from_millis(160);
 const DOCUMENT: &str = "document";
@@ -173,6 +175,20 @@ pub struct Document {
     selecting: bool,
     /// The find bar, while open.
     find: Option<Find>,
+    /// When the file was last changed, and its size, as last loaded.
+    stamp: Option<Stamp>,
+    /// A newer stamp seen on the last check: the file is being written, and
+    /// is reloaded once the stamp holds still for a check.
+    changing: Option<Stamp>,
+    reloading: bool,
+}
+
+/// What tells that a file changed on disk.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 /// A place in a page's text: the page, and a caret on it (before the
@@ -256,6 +272,25 @@ pub struct Page {
     /// The page's text, for selecting, while the page is near the view.
     text: Option<PageText>,
     text_pending: bool,
+    /// The bitmap is from before the file changed, shown until a new one comes.
+    stale: bool,
+}
+
+impl Page {
+    fn new((width, height): (f32, f32)) -> Self {
+        Self {
+            size: Size::new(width, height),
+            image: None,
+            pending: None,
+            detail: None,
+            pending_detail: None,
+            strokes: Vec::new(),
+            links: Vec::new(),
+            text: None,
+            text_pending: false,
+            stale: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +335,10 @@ pub enum Message {
     PageSubmit,
     /// Go to a page (and a spot on it) from the outline, remembering the way back.
     Jump(usize, Option<f32>),
+    /// Time to see whether the open file changed on disk.
+    CheckFile,
+    /// The open file, opened again after it changed, for a document id.
+    Reloaded(u64, Result<pdf::DocInfo, OpenError>),
     /// Headings found on pages up to the given one, for a document id.
     Scanned(u64, usize, Vec<Heading>),
     FollowLink(Target),
@@ -464,7 +503,12 @@ impl App {
             Subscription::none()
         };
         let theme = iced::system::theme_changes().map(Message::SystemTheme);
-        Subscription::batch([events, keys, frames, theme])
+        let watch = if self.doc.is_some() {
+            iced::time::every(FILE_CHECK).map(|_| Message::CheckFile)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([events, keys, frames, theme, watch])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -598,6 +642,7 @@ impl App {
                 {
                     page.pending = None;
                     if let Some((image, links)) = rendered {
+                        page.stale = false;
                         page.image = Some((bitmap, image));
                         page.links = links;
                     }
@@ -682,6 +727,37 @@ impl App {
                 }
             }
             Message::Jump(page, top) => return self.jump(page, top),
+            Message::CheckFile => {
+                let Some(doc) = self.doc.as_mut().filter(|doc| !doc.reloading) else { return Task::none() };
+                let now = stamp(&doc.path);
+                // Gone means it's being replaced; wait for the new one.
+                if now == doc.stamp || now.is_none() {
+                    doc.changing = None;
+                    return Task::none();
+                }
+                // Maybe still being written; give it another check.
+                if doc.changing != now {
+                    doc.changing = now;
+                    return Task::none();
+                }
+                doc.stamp = now;
+                doc.changing = None;
+                let Ok(worker) = &self.pdf else { return Task::none() };
+                doc.reloading = true;
+                let id = doc.id;
+                return Task::perform(worker.clone().reload(), move |result| Message::Reloaded(id, result));
+            }
+            Message::Reloaded(id, result) => {
+                let Some(doc) = self.doc.as_mut().filter(|doc| doc.id == id) else { return Task::none() };
+                doc.reloading = false;
+                // A file caught half written stays as it was; the next write
+                // brings another try.
+                let Ok(info) = result else { return Task::none() };
+                if info.pages.is_empty() {
+                    return Task::none();
+                }
+                return self.reload(info);
+            }
             Message::Scanned(id, end, found) => {
                 let Some(doc) = self.doc.as_mut().filter(|doc| doc.id == id) else { return Task::none() };
                 let Some(scan) = &mut doc.scan else { return Task::none() };
@@ -1077,21 +1153,10 @@ impl App {
             name: path
                 .file_name()
                 .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into()),
-            pages: info
-                .pages
-                .into_iter()
-                .map(|(w, h)| Page {
-                    size: Size::new(w, h),
-                    image: None,
-                    pending: None,
-                    detail: None,
-                    pending_detail: None,
-                    strokes: Vec::new(),
-                    links: Vec::new(),
-                    text: None,
-                    text_pending: false,
-                })
-                .collect(),
+            stamp: stamp(&path),
+            changing: None,
+            reloading: false,
+            pages: info.pages.into_iter().map(Page::new).collect(),
             file_outline: info.outline.clone(),
             outline: info.outline,
             scan: None,
@@ -1125,6 +1190,58 @@ impl App {
         };
         let scan = if self.settings.scan_subsections { self.start_scan() } else { Task::none() };
         Task::batch([show, scan])
+    }
+
+    /// Shows the open file again after it changed on disk, keeping the place,
+    /// zoom, rotation, folding, drawings (on pages that still exist) and the
+    /// search. Old bitmaps stay up until new ones come, so it doesn't flash.
+    fn reload(&mut self, info: pdf::DocInfo) -> Task<Message> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let Some(doc) = &mut self.doc else { return Task::none() };
+        let spot = doc.locate(doc.offset.y);
+        let count = info.pages.len();
+        let mut old = std::mem::take(&mut doc.pages).into_iter();
+        doc.pages = info
+            .pages
+            .into_iter()
+            .map(|size| {
+                let mut page = Page::new(size);
+                if let Some(before) = old.next() {
+                    page.strokes = before.strokes;
+                    if before.size == page.size {
+                        page.image = before.image;
+                        page.stale = page.image.is_some();
+                    }
+                }
+                page
+            })
+            .collect();
+        doc.id = id;
+        doc.history.retain(|&page| page < count);
+        doc.undone.retain(|(page, _)| *page < count);
+        doc.back.retain(|spot| spot.0 < count);
+        doc.forward.retain(|spot| spot.0 < count);
+        doc.collapsed = keep_collapsed(&doc.file_outline, &doc.collapsed, &info.outline);
+        doc.file_outline = info.outline.clone();
+        doc.outline = info.outline;
+        doc.scan = None;
+        doc.selection = None;
+        doc.selecting = false;
+        doc.glide = None;
+        doc.current = doc.current.min(count - 1);
+        let query = doc.find.as_ref().map(|find| find.query.clone());
+        if let Some(mode) = doc.fit {
+            let zoom = self.fit_zoom(mode);
+            if let Some(doc) = &mut self.doc {
+                doc.zoom = zoom;
+            }
+        }
+        let spot = if spot.0 < count { spot } else { (count - 1, 0.0) };
+        let show = self.go_to_spot(spot);
+        let scan = if self.settings.scan_subsections { self.start_scan() } else { Task::none() };
+        let find = query.map_or_else(Task::none, |query| self.update(Message::FindInput(query)));
+        Task::batch([show, scan, find])
     }
 
     /// Scans the open document for numbered headings, a few pages at a time.
@@ -1444,7 +1561,8 @@ impl App {
                 }
             }
             wanted.insert(index, bitmap);
-            if !page.image.as_ref().is_some_and(|(have, _)| *have == bitmap) && page.pending != Some(bitmap) {
+            let current = !page.stale && page.image.as_ref().is_some_and(|(have, _)| *have == bitmap);
+            if !current && page.pending != Some(bitmap) {
                 page.pending = Some(bitmap);
                 let id = doc.id;
                 tasks.push(Task::perform(worker.clone().render(index, bitmap), move |rendered| {
@@ -1473,7 +1591,9 @@ impl App {
 
 
 /// Continuous scrolling needs a small pixel margin. Slide navigation needs
-/// whole pages on either side, even when zoom makes them taller than the view.
+/// whole pages on either side, even when zoom makes them taller than the
+/// view: two each way while pages fit the view, one when zoomed in past
+/// that, since each whole page's bitmap can then reach the 64 MB cap.
 fn pages_to_render(tops: &[f32], heights: &[f32], start: f32, height: f32, slides: bool) -> Vec<usize> {
     if tops.is_empty() {
         return Vec::new();
@@ -1481,7 +1601,9 @@ fn pages_to_render(tops: &[f32], heights: &[f32], start: f32, height: f32, slide
     let end = start + height;
     let first = tops.partition_point(|&top| top <= start).saturating_sub(1);
     let last = tops.partition_point(|&top| top < end).saturating_sub(1);
-    let neighbors = first.saturating_sub(2)..=last.saturating_add(2).min(tops.len() - 1);
+    let fits = (first..=last).all(|index| heights[index] <= height);
+    let reach = if fits { 2 } else { 1 };
+    let neighbors = first.saturating_sub(reach)..=last.saturating_add(reach).min(tops.len() - 1);
     let mut pages: Vec<_> = (0..tops.len()).filter(|&index| {
         let near = tops[index] + heights[index] >= start - height / 2.0
             && tops[index] <= end + height / 2.0;
@@ -1569,16 +1691,26 @@ mod render_tests {
     use super::pages_to_render;
 
     #[test]
-    fn slide_cache_keeps_two_whole_neighbors_at_high_zoom() {
+    fn slide_cache_keeps_one_whole_neighbor_at_high_zoom() {
         let tops = [10.0, 2020.0, 4030.0, 6040.0, 8050.0, 10060.0, 12070.0];
         let heights = [2000.0; 7];
         let pages = pages_to_render(&tops, &heights, 6040.0, 600.0, true);
-        assert_eq!(pages, vec![3, 2, 4, 1, 5]);
+        assert_eq!(pages, vec![3, 2, 4]);
         let next = pages_to_render(&tops, &heights, 8050.0, 600.0, true);
         // Advancing retains the page we left and already has the destination.
         assert!(pages.contains(&4));
         assert!(next.contains(&3));
-        assert!(!next.contains(&1));
+        assert!(!next.contains(&2));
+    }
+
+    #[test]
+    fn slide_cache_keeps_two_whole_neighbors_when_pages_fit() {
+        let tops = [10.0, 520.0, 1030.0, 1540.0, 2050.0, 2560.0, 3070.0];
+        let pages = pages_to_render(&tops, &[500.0; 7], 1540.0, 600.0, true);
+        assert_eq!(&pages[..2], &[3, 4]);
+        for page in [1, 2, 4, 5] {
+            assert!(pages.contains(&page));
+        }
     }
 
     #[test]

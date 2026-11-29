@@ -197,6 +197,7 @@ pub struct Heading {
 
 enum Request {
     Open(PathBuf, Option<String>, oneshot::Sender<Result<DocInfo, OpenError>>),
+    Reload(oneshot::Sender<Result<DocInfo, OpenError>>),
     Render(usize, Bitmap, oneshot::Sender<Option<Rendered>>),
     RenderDetail(usize, Detail, oneshot::Sender<Option<image::Handle>>),
     #[cfg(not(windows))]
@@ -245,6 +246,15 @@ impl Worker {
     pub async fn open(self, path: PathBuf, password: Option<String>) -> Result<DocInfo, OpenError> {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Request::Open(path, password, reply));
+        rx.await.unwrap_or_else(|_| Err(OpenError::Failed("PDF engine stopped".into())))
+    }
+
+    /// Opens the open file again, with the same password, after it changed
+    /// on disk. If that fails (say, it's still being written), the old copy
+    /// stays open.
+    pub async fn reload(self) -> Result<DocInfo, OpenError> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(Request::Reload(reply));
         rx.await.unwrap_or_else(|_| Err(OpenError::Failed("PDF engine stopped".into())))
     }
 
@@ -324,6 +334,17 @@ fn run(mut rx: mpsc::UnboundedReceiver<Request>, (wanted, wanted_details): (Want
                     open = Some((path, password, doc));
                     info
                 });
+                let _ = reply.send(result);
+            }
+            Request::Reload(reply) => {
+                let result = match &mut open {
+                    Some((path, password, doc)) => load(path, password.as_deref()).map(|new| {
+                        scanning = None;
+                        *doc = new;
+                        describe(doc)
+                    }),
+                    None => Err(OpenError::Failed("No document is open.".into())),
+                };
                 let _ = reply.send(result);
             }
             Request::Render(index, bitmap, reply) => {
@@ -407,11 +428,17 @@ fn run(mut rx: mpsc::UnboundedReceiver<Request>, (wanted, wanted_details): (Want
 
 /// Opens a file, unlocking it with `password` if it needs one. Files with
 /// only a permissions password open without one, as in pdf.js.
+///
+/// The file is read into memory rather than kept open: on Windows an open
+/// file can't be deleted or written over, which breaks programs that
+/// regenerate the PDF (they'd fail, often silently) and so reloading. It also
+/// means a file being rewritten can't be read half-written. MuPDF copies the
+/// bytes, so only one copy stays.
 fn load(path: &Path, password: Option<&str>) -> Result<Document, OpenError> {
-    // MuPDF takes paths as text on Windows.
-    #[cfg(windows)]
-    let path = path.to_str().ok_or_else(|| OpenError::Failed("Couldn't read this file's name.".into()))?;
-    let mut doc = Document::open(path).map_err(|e| OpenError::Failed(format!("Couldn't open this file ({e}).")))?;
+    let failed = |e: &dyn std::fmt::Display| OpenError::Failed(format!("Couldn't open this file ({e})."));
+    let bytes = std::fs::read(path).map_err(|e| failed(&e))?;
+    let mut doc = Document::from_bytes(&bytes, "application/pdf").map_err(|e| failed(&e))?;
+    drop(bytes);
     if doc.needs_password().unwrap_or(false) {
         let unlocked = password.is_some_and(|password| doc.authenticate(password).unwrap_or(false));
         if !unlocked {
